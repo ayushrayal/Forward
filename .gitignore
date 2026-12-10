@@ -1,0 +1,35 @@
+# Dependencies
+node_modules/
+
+# Builds
+frontend/dist/
+*.tsbuildinfo
+
+# Environment files (real values never committed; see .env.example)
+.env
+.env.*
+!.env.example
+
+# Runtime data — device registry, hub identity, agent credentials
+backend/data/
+pc-agent/data/
+*.tmp
+*.corrupt-*
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Test artifacts
+.test-data/
+coverage/
+e2e-artifacts/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/

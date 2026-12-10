@@ -1,0 +1,20 @@
+{
+  "name": "@forward/pc-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Forward PC Agent: pairs a Windows PC with the Forward hub and keeps its presence live",
+  "type": "module",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=22.22.0"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test --test-concurrency=1 \"test/**/*.test.js\""
+  },
+  "dependencies": {
+    "bonjour-service": "^1.4.4",
+    "qrcode": "^1.5.4",
+    "socket.io-client": "^4.8.4"
+  }
+}
