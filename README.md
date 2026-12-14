@@ -52,10 +52,12 @@ npm run dev
 npm run agent
 ```
 
-The hub prints the dashboard URLs phones can use, for example:
+The hub prints where it can be reached **right now**, and prints it again whenever Windows switches networks:
 
 ```
-Dashboard URLs for phones on this network: http://192.168.43.10:5173
+[hub:network] Active interface: Wi-Fi 10.71.4.23 (default route)
+[hub:network] Backend reachable at: http://10.71.4.23:4000  (health: /api/health)
+[hub:network] Dashboard for phones: http://10.71.4.23:5173
 ```
 
 On **every other PC**: install Node.js, copy the project, run `npm install`, then start only the agent:
@@ -64,11 +66,15 @@ On **every other PC**: install Node.js, copy the project, run `npm install`, the
 npm run agent
 ```
 
-The agent finds the hub with mDNS. If that fails (common on phone hotspots), set the hub address in `pc-agent\.env`:
+The agent looks for the hub in this order, and logs the method that worked (or why each one failed):
 
-```
-FORWARD_HUB_URL=http://192.168.43.10:4000
-```
+1. `FORWARD_HUB_URL` from `pc-agent\.env`, if set.
+2. **This PC** (`http://127.0.0.1:4000`). On the hub laptop this always works, whatever its IP is.
+3. The hub URL that worked last time. If it no longer answers, the agent says it's stale and forgets it.
+4. mDNS (`_forward-hub._tcp`). Phone hotspots often block it.
+5. A scan of this PC's own `/24` subnet for port 4000. This finds a hub on another PC when mDNS is blocked.
+
+If none of these work, set `FORWARD_HUB_URL=http://<hub PC IP>:4000` in `pc-agent\.env`.
 
 | Command | What it does |
 | --- | --- |
@@ -102,7 +108,20 @@ FORWARD_HUB_URL=http://192.168.43.10:4000
 
 To add more PCs, run the agent on each one and repeat. The phone keeps its identity, so every PC appears as a separate, selectable device.
 
-To use the dashboard **on a PC**, open http://127.0.0.1:47100 and click **Open Forward dashboard on this PC**. This signs that browser in as the PC with a one-time link, so no second pairing is needed.
+### Using the dashboard on a PC
+
+A PC browser never uses the phone-pairing form. Open the dashboard (http://localhost:5173) on the PC:
+
+- **Not signed in yet:** the dashboard recognises that it's open on a PC and shows **Open Forward dashboard on this PC**. That opens the PC Agent page (http://127.0.0.1:47100). Click the same button there, and you come back to the dashboard signed in as this PC.
+- **Signed in:** the dashboard shows **This PC** with its name, ID and live status, plus your other devices. Refreshing keeps you signed in.
+
+Being on the PC or on the same network never signs a browser in. Only the agent's one-time link does, and the agent sends that link only back to a real Forward dashboard address. `http://localhost:5173` and `http://<LAN IP>:5173` count as separate websites, so each one is signed in separately. Both stay the same PC device, never a duplicate, and each PC keeps at most 5 browser sign-ins.
+
+| Browser | Not signed in | Signed in |
+| --- | --- | --- |
+| Windows PC (with the agent) | *Open Forward dashboard on this PC* | **This PC** card + devices |
+| Android phone | *Pair with a PC* (code entry, verification number) | Devices, with the phone marked *This device* |
+| Anything else | Both options | (as the device it signed in as) |
 
 ## Windows Firewall
 
@@ -118,7 +137,24 @@ New-NetFirewallRule -DisplayName "Forward agent (47101)"    -Direction Inbound -
 New-NetFirewallRule -DisplayName "Forward mDNS (5353)"      -Direction Inbound -Protocol UDP -LocalPort 5353 -Action Allow -Profile Private
 ```
 
-Then make sure the network itself is set to **Private**: *Settings → Network & internet → Wi-Fi → (your network or the phone hotspot) → Network profile type → Private*. A hotspot joined for the first time is usually marked **Public**, and these rules won't apply to it.
+Then make sure the network itself is set to **Private**: *Settings → Network & internet → Wi-Fi → (your network or the phone hotspot) → Network profile type → Private*. A hotspot joined for the first time is usually marked **Public**, and these rules won't apply to it. The hub and agent now check this at startup and after every network change, and log a warning naming the network if it is Public.
+
+The same check and fix from PowerShell (the second command needs Administrator):
+
+```powershell
+Get-NetConnectionProfile | Select-Object InterfaceAlias, Name, NetworkCategory
+Set-NetConnectionProfile -InterfaceAlias "Wi-Fi" -NetworkCategory Private
+```
+
+Windows remembers the choice per network name, so you only do this once per hotspot.
+
+If you ever clicked **Cancel** on the "Allow Node.js" prompt, Windows created a **Block** rule for `node.exe`, and block rules override the allow rules above. Check for it with:
+
+```powershell
+Get-NetFirewallApplicationFilter -Program "*node.exe" | Get-NetFirewallRule | Select-Object DisplayName, Enabled, Direction, Action, Profile
+```
+
+Delete or disable any `Block` entry for the Private profile (*Windows Defender Firewall → Advanced settings → Inbound Rules*).
 
 Never open these ports on the Public profile or forward them on a router. The PC Agent page (47100) only listens on 127.0.0.1.
 
@@ -130,26 +166,42 @@ Never open these ports on the Public profile or forward them on a router. The PC
 4. Check: the dashboard shows the PC as **Online**, and the counts are correct. Stop the agent with Ctrl+C: the card changes to **Offline / Registered but not reachable** within a second. Restart it: it comes back online with the same device ID.
 5. Open the PC's details → **Test from this browser**. This checks whether the phone can reach that PC directly, which file transfers will need in Phase 2.
 
-## Phone hotspot testing
+## Finding the laptop's current IP
 
-1. Turn on the hotspot on the Android phone. Connect the hub PC (and any other PCs) to it.
-2. On each PC, set the hotspot network to **Private** (see Windows Firewall above).
-3. Run `ipconfig` on the hub PC and note its IPv4 address on the Wi-Fi adapter (often `192.168.43.x` or `10.x.x.x`; Android picks the range).
-4. On the phone, open `http://<that IP>:5173`. The phone is the gateway, so phone→PC traffic normally works.
-5. Other PCs: if mDNS doesn't find the hub, set `FORWARD_HUB_URL=http://<hub IP>:4000` in their `pc-agent\.env`.
-6. PC↔PC traffic can be blocked by the hotspot's client isolation, depending on the phone model. In that case a second PC's agent shows **Hub not found**, even though the phone reaches both PCs. Forward reports this instead of hiding it. The workaround is to run a hub on each PC (each pairs separately) or use a regular Wi-Fi router.
-7. On each PC's details page, use **Check from hub** and **Test from this browser** to see which routes actually work on your hotspot.
+The IP changes whenever the laptop switches networks. Any one of these shows the current one:
+
+- **Hub terminal:** the `Dashboard for phones:` line. It's printed at startup and again after every network change.
+- **Agent page** http://127.0.0.1:47100: the **Phone URL** row.
+- **PowerShell:** `ipconfig`, then look for *IPv4 Address* under **Wireless LAN adapter Wi-Fi**. Ignore `vEthernet`, `Local Area Connection*` and VirtualBox/VMware adapters.
+
+## Phone hotspot setup (Android phone + Windows laptop)
+
+This works without any external Wi-Fi. The phone's 5G data stays on, and that's normal.
+
+1. On the phone, turn on **Hotspot**. Connect the laptop to it, and wait until Windows shows it as connected.
+2. On the laptop, set the hotspot network to **Private** (see Windows Firewall). Watch for a `PUBLIC` warning in the hub log.
+3. On the laptop, run `npm run dev` and, in a second terminal, `npm run agent`. If they were already running, you don't need to restart them: within about 5 seconds the hub logs `Network changed: … → …` with the new URLs, and the agent reconnects through `127.0.0.1` (no re-pairing).
+4. On the phone, open Chrome at the hub's `Dashboard for phones:` URL (e.g. `http://10.71.4.23:5173`). Use the **current** address. An address from your home Wi-Fi (e.g. `192.168.1.212`) no longer exists on the hotspot.
+5. Optional check from the phone: open `http://<laptop IP>:4000/api/health`. It should show `"status":"ok"`.
+6. Pair: scan the QR code shown by the agent (it uses the current IP and is refreshed automatically if the IP changes), confirm the matching number on the laptop.
+
+Phone → laptop works on every Android hotspot, because the phone is the gateway. **Laptop ↔ laptop** may be blocked by the hotspot's *client isolation*, depending on the phone model. A second PC's agent then reports each failed discovery method and its reason. Forward reports this honestly; the workaround is a normal Wi-Fi router.
+
+**After a network change, the phone is a new website to Chrome.** The browser keeps Forward's login per address (`http://IP:port`). When the laptop's IP changes, the phone has to pair again once on the new address. The laptop keeps its device ID and never re-pairs. The laptop often keeps its IP while the hotspot stays on, but newer Android versions may choose a new address range when the hotspot is restarted.
 
 ## Troubleshooting
 
 | Symptom | Fix |
 | --- | --- |
-| Phone shows *Hub unreachable* / page won't load | Firewall rules + network set to **Private**; check you used the hub PC's current IP (`ipconfig`). |
-| Agent says *No Forward hub found* | Hub running? Set `FORWARD_HUB_URL` in `pc-agent\.env`. |
+| Phone shows *Hub unreachable* / page won't load | Firewall rules + network set to **Private**; open the hub PC's **current** IP (see *Finding the laptop's current IP*). |
+| `ERR_NETWORK_CHANGED` on the phone | Chrome's network changed during the load (e.g. Wi-Fi dropped while the hotspot came up). Wait until the hotspot shows the laptop as connected, then reload. If the laptop's IP changed, open the new URL. The dashboard retries by itself once the phone is back online. |
+| Agent says *No Forward hub found* | The agent logs each method it tried and why it failed (refused = hub not running; timed out = no device at that IP; unreachable = address belongs to another network). Start the hub, or set `FORWARD_HUB_URL` in `pc-agent\.env`. |
+| Agent logs *Stored hub URL … is stale* | Expected after a network switch. The old IP is dropped and the hub is found again (on the hub laptop, via `127.0.0.1`). |
 | *Hub only* / *not answering a direct check* | Allow TCP 47101 (Private) on that PC; hotspot may isolate clients. |
 | Phone goes *Offline* when you switch apps | Expected: Android pauses background tabs. It comes back as soon as Forward is in front again. |
 | Pairing code rejected | Codes expire after 5 minutes and work once. The agent creates a new one automatically. |
 | Start over on a PC | `npm run agent:reset`, then `npm run agent`. |
+| `Failed to resolve import "lucide-react"` or `ERR_MODULE_NOT_FOUND` (e.g. `express`) | `npm install` did not finish. Pause OneDrive syncing (it locks files mid-install), delete `node_modules` and `frontend\node_modules`, run `npm ci` from the repo root, and wait for `added N packages` with no `npm error` lines. Always install from the repo root, not inside `backend` or `frontend`. |
 
 ## Security summary
 
