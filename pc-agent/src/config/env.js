@@ -46,9 +46,14 @@ export function createAgentConfig(env = process.env, overrides = {}) {
     lanPort: readInt(env, 'AGENT_LAN_PORT', 47101),
     lanHost: env.AGENT_LAN_HOST || '0.0.0.0',
     discoveryTimeoutMs: readInt(env, 'AGENT_DISCOVERY_TIMEOUT_MS', 4000),
-    networkCheckIntervalMs: readInt(env, 'AGENT_NETWORK_CHECK_INTERVAL_MS', 10_000),
+    // Port of a hub running on this same PC (checked on 127.0.0.1, so it survives IP changes).
+    localHubPort: readInt(env, 'AGENT_LOCAL_HUB_PORT', 4000),
+    // Last-resort discovery: probe this PC's /24 subnet for a hub on localHubPort (for hotspots that block mDNS).
+    subnetScan: !/^(0|false|no|off)$/i.test(env.AGENT_SUBNET_SCAN ?? 'true'),
+    subnetScanTimeoutMs: readInt(env, 'AGENT_SUBNET_SCAN_TIMEOUT_MS', 700),
+    networkCheckIntervalMs: readInt(env, 'AGENT_NETWORK_CHECK_INTERVAL_MS', 5_000),
     pairingPollIntervalMs: readInt(env, 'AGENT_PAIRING_POLL_INTERVAL_MS', 1500),
-    rediscoverAfterMs: readInt(env, 'AGENT_REDISCOVER_AFTER_MS', 30_000),
+    rediscoverAfterMs: readInt(env, 'AGENT_REDISCOVER_AFTER_MS', 15_000),
     logLevel: env.LOG_LEVEL || 'info',
     interactive: env.AGENT_NON_INTERACTIVE ? false : Boolean(process.stdin.isTTY),
     ...overrides,

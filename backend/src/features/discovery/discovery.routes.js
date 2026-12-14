@@ -16,7 +16,7 @@ export function hubProof(tokenHash, challenge) {
   return hmacHex(tokenHash, `hub:${challenge}`);
 }
 
-export function createDiscoveryRoutes({ hubIdentity, config, deviceService, getFrontendUrls }) {
+export function createDiscoveryRoutes({ hubIdentity, config, deviceService, getFrontendUrls, getNetworkInfo, classifyRequester }) {
   const router = Router();
 
   // Public, non-sensitive: lets an agent confirm that an address really is a Forward hub.
@@ -30,9 +30,20 @@ export function createDiscoveryRoutes({ hubIdentity, config, deviceService, getF
         version: config.version,
         apiVersion: 1,
         frontendUrls: getFrontendUrls(),
+        ...getNetworkInfo(),
         heartbeatIntervalMs: config.presence.heartbeatIntervalMs,
       },
     }),
+  );
+
+  /**
+   * UI hint only — never authentication. Tells a signed-out browser whether its request comes from
+   * a PC (this hub's own machine, or the LAN address a paired PC Agent reported), so the dashboard
+   * can offer "Open Forward dashboard on this PC" instead of the phone-pairing screen. Signing in
+   * still requires the one-time ticket from that PC's agent. No names or IDs are returned.
+   */
+  router.get('/whoami', (req, res) =>
+    sendSuccess(res, { message: 'Requester classification (UI hint only)', data: classifyRequester(req.ip) }),
   );
 
   router.post('/verify', validate({ body: verifySchema }), (req, res) => {

@@ -8,6 +8,8 @@ import { StatusDot } from '../../components/ui/status-dot.jsx';
 import { DeviceCard } from '../devices/components/device-card.jsx';
 import { StatTile } from '../devices/components/stat-tile.jsx';
 import { useSortedDevices } from '../devices/use-sorted-devices.js';
+import { PcSignInCard } from '../pc/pc-sign-in-card.jsx';
+import { ThisPcCard } from '../pc/this-pc-card.jsx';
 import { summarizeConnection } from '../session/connection-summary.js';
 import { useSession } from '../session/session-context.js';
 
@@ -77,10 +79,27 @@ function Welcome() {
   );
 }
 
+/** Signed out, not recognisably a PC, not Android: offer both paths instead of guessing. */
+function ChooseRole() {
+  const navigate = useNavigate();
+  return (
+    <div className="grid gap-4 md:grid-cols-2" data-testid="choose-role">
+      <PcSignInCard pcPaired={null} />
+      <Card className="animate-rise [animation-delay:120ms]">
+        <h2 className="text-lg font-semibold tracking-tight">On an Android phone?</h2>
+        <p className="mt-1 text-sm text-ink-300">Pair the phone with a PC using the code its Forward agent shows, then confirm on the PC.</p>
+        <Button size="lg" variant="secondary" className="mt-6 w-full" icon={Plus} onClick={() => navigate('/pair')}>
+          Pair with a PC
+        </Button>
+      </Card>
+    </div>
+  );
+}
+
 export function DashboardPage() {
   const session = useSession();
   const navigate = useNavigate();
-  const { isPaired, devices, me, loadState, loadError, selectedDeviceId } = session;
+  const { isPaired, devices, me, loadState, loadError, selectedDeviceId, role } = session;
   const sorted = useSortedDevices(devices, me?.id);
   const online = devices.filter((d) => d.status === 'online').length;
   const selected = devices.find((d) => d.id === selectedDeviceId);
@@ -93,7 +112,7 @@ export function DashboardPage() {
         title="Your devices"
         description="Private, device-to-device. Everything here is live from the hub on your network."
         action={
-          isPaired && (
+          role === 'phone' && (
             <Button icon={Plus} onClick={() => navigate('/pair')}>
               Add device
             </Button>
@@ -104,7 +123,11 @@ export function DashboardPage() {
       <div className="space-y-5">
         <ConnectionCard />
 
-        {!isPaired && <Welcome />}
+        {(role === 'detecting' || role === 'loading') && <SkeletonCard />}
+        {role === 'phone-unpaired' && <Welcome />}
+        {role === 'pc-signed-out' && <PcSignInCard pcPaired={session.requester.pcPaired} />}
+        {role === 'unknown' && <ChooseRole />}
+        {role === 'pc' && me && <ThisPcCard device={me} />}
 
         {isPaired && (
           <>
@@ -135,7 +158,7 @@ export function DashboardPage() {
               </div>
             )}
 
-            {loadState === 'ready' && !hasOtherPcs && (
+            {loadState === 'ready' && !hasOtherPcs && role === 'phone' && (
               <EmptyState
                 icon={Monitor}
                 title="No PCs yet"

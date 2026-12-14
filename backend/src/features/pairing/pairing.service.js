@@ -99,7 +99,8 @@ export class PairingService {
 
   getSessionStatus(sessionId, sessionSecret) {
     const session = this.#agentSession(sessionId, sessionSecret);
-    return this.#sessionView(session);
+    // Current dashboard URLs, so the agent can refresh its QR code if this PC's IP changed mid-pairing.
+    return { ...this.#sessionView(session), frontendUrls: this.getFrontendUrls() };
   }
 
   claim({ code, deviceName, auth }) {

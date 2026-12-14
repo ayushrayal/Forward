@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { io } from 'socket.io-client';
 import { apiRequest } from '../../lib/api-client.js';
 import { loadIdentity, loadSelectedDeviceId, saveIdentity, saveSelectedDeviceId } from '../../lib/device-storage.js';
+import { isAndroidBrowser } from '../../lib/format.js';
 import { SessionContext } from './session-context.js';
 
 const UNPAIRED_NOTICE = 'This browser is no longer paired with the hub (it was removed or its credential was replaced). Pair again to continue.';
@@ -29,6 +30,9 @@ export function SessionProvider({ children }) {
   const [hub, setHub] = useState({ status: 'checking', info: null, checkedAt: null });
   const [socketStatus, setSocketStatus] = useState('idle');
   const [hubConfig, setHubConfig] = useState(null);
+  const [hubNetwork, setHubNetwork] = useState(null);
+  // Hub's hint about where a signed-out browser is (on a PC or not). Never used as authentication.
+  const [requester, setRequester] = useState({ status: 'loading', onPc: false, pcPaired: null });
   const [notice, setNotice] = useState(null);
   const [selectedDeviceId, setSelectedDeviceId] = useState(() => loadSelectedDeviceId());
   const socketRef = useRef(null);
@@ -51,6 +55,11 @@ export function SessionProvider({ children }) {
       apiRequest('/health', { timeoutMs: 4000 }).then(
         ({ data }) => {
           setHub({ status: 'reachable', info: data, checkedAt: Date.now() });
+          // Current addresses of the hub PC (they change when it switches Wi-Fi ↔ hotspot).
+          apiRequest('/discovery', { timeoutMs: 4000 }).then(
+            ({ data: info }) => setHubNetwork({ frontendUrls: info.frontendUrls, backendUrls: info.backendUrls, primaryInterface: info.primaryInterface }),
+            () => {},
+          );
           return true;
         },
         () => {
@@ -67,8 +76,29 @@ export function SessionProvider({ children }) {
     const timer = setInterval(() => {
       if (!socketRef.current?.connected) checkHub();
     }, 5000);
-    return () => clearInterval(timer);
+    // Android fires "online" when Wi-Fi / hotspot / mobile data settle after ERR_NETWORK_CHANGED.
+    const onOnline = () => {
+      checkHub();
+      if (socketRef.current && !socketRef.current.connected) socketRef.current.connect();
+    };
+    window.addEventListener('online', onOnline);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('online', onOnline);
+    };
   }, [checkHub]);
+
+  useEffect(() => {
+    if (identity) return undefined;
+    let cancelled = false;
+    apiRequest('/discovery/whoami', { timeoutMs: 4000 }).then(
+      ({ data }) => !cancelled && setRequester({ status: 'ready', ...data }),
+      () => !cancelled && setRequester((previous) => ({ ...previous, status: 'error' })),
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [identity, hub.status]);
 
   const refresh = useCallback(() => {
     if (!token) return Promise.resolve();
@@ -128,6 +158,7 @@ export function SessionProvider({ children }) {
       clearInterval(heartbeat);
       heartbeat = setInterval(beat, config.heartbeatIntervalMs);
     });
+    socket.on('hub:network', (info) => setHubNetwork(info));
     socket.on('devices:snapshot', ({ devices: list }) => {
       setDevices(list);
       setLoadState('ready');
@@ -166,6 +197,24 @@ export function SessionProvider({ children }) {
     () => (identity ? (devices.find((d) => d.id === identity.deviceId) ?? meFallback) : null),
     [identity, devices, meFallback],
   );
+
+  /**
+   * Which experience this browser gets, from real evidence first:
+   *   pc / phone       — signed in: the device type of its credential on the hub
+   *   pc-signed-out    — not signed in, but the hub sees the request coming from a PC
+   *   phone-unpaired   — not signed in, Android browser
+   *   unknown          — not signed in, no PC evidence, not Android (offer both paths)
+   *   loading / detecting — still finding out (render nothing role-specific yet)
+   * The user-agent only breaks ties: an Android browser is never treated as the Windows PC.
+   */
+  const role = useMemo(() => {
+    const android = isAndroidBrowser();
+    if (identity) return me ? (me.type === 'windows' ? 'pc' : 'phone') : 'loading';
+    if (requester.status === 'loading') return 'detecting';
+    if (requester.onPc && !android) return 'pc-signed-out';
+    if (android) return 'phone-unpaired';
+    return 'unknown';
+  }, [identity, me, requester]);
 
   const signOut = useCallback(async () => {
     if (!token || !me) return signOutLocal();
@@ -254,6 +303,9 @@ export function SessionProvider({ children }) {
       loadError,
       hub,
       hubConfig,
+      hubNetwork,
+      role,
+      requester,
       socketStatus: identity && socketStatus === 'idle' ? 'connecting' : socketStatus,
       notice,
       selectedDeviceId: devices.some((d) => d.id === selectedDeviceId) ? selectedDeviceId : null,
@@ -277,6 +329,9 @@ export function SessionProvider({ children }) {
       loadError,
       hub,
       hubConfig,
+      hubNetwork,
+      role,
+      requester,
       socketStatus,
       notice,
       selectedDeviceId,

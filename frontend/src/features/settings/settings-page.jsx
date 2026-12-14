@@ -26,7 +26,7 @@ export function SettingsPage() {
   const toast = useToast();
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const { me, credentialKind, hub, hubConfig, isPaired } = session;
+  const { me, credentialKind, hub, hubConfig, hubNetwork, isPaired } = session;
   const summary = summarizeConnection(session);
   const isPcBrowser = me?.type === 'windows' && credentialKind === 'browser';
 
@@ -90,9 +90,21 @@ export function SettingsPage() {
             </Row>
             <Row label="Hub name">{hub.info?.hubName ?? '—'}</Row>
             <Row label="Version">{hub.info?.version ?? '—'}</Row>
-            <Row label="Address" mono>
+            <Row label="Opened at" mono>
               {window.location.origin}
             </Row>
+            {hubNetwork && (
+              <Row label="Hub network">
+                {hubNetwork.primaryInterface
+                  ? `${hubNetwork.primaryInterface.name} · ${hubNetwork.primaryInterface.address}`
+                  : 'No LAN address'}
+              </Row>
+            )}
+            {hubNetwork?.frontendUrls?.length > 0 && (
+              <Row label="Dashboard URLs" mono>
+                {hubNetwork.frontendUrls.join(', ')}
+              </Row>
+            )}
             {hubConfig && <Row label="Heartbeat">every {Math.round(hubConfig.heartbeatIntervalMs / 1000)} s · offline after {Math.round(hubConfig.heartbeatTimeoutMs / 1000)} s</Row>}
           </dl>
           <Button variant="secondary" className="mt-5 w-full" onClick={() => session.checkHub()}>

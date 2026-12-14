@@ -8,7 +8,8 @@ import { createCredentialStore } from './identity/credential-store.js';
 import { createLanServer } from './local-server/lan-server.js';
 import { ConfirmationBroker } from './pairing/confirmation-broker.js';
 import { printPairingBanner, printStatus } from './terminal/terminal-ui.js';
-import { isLoopbackHost, listLanAddresses } from './utils/network.js';
+import { isLoopbackHost, readNetworkSnapshot } from './utils/network.js';
+import { publicProfileWarnings, readWindowsNetworkProfiles } from './utils/windows-network-profile.js';
 
 const sleep = (ms, signal) =>
   new Promise((resolve) => {
@@ -44,6 +45,11 @@ export class ForwardAgent extends EventEmitter {
     this.abort = new AbortController();
     this.uiUrl = '';
     this.view = { phase: 'starting', message: 'Starting…', connection: null, pairing: null };
+    this.network = { primaryAddress: null, candidates: [], usable: [], key: '' };
+    this.readSnapshot = config.readNetworkSnapshot ?? readNetworkSnapshot;
+    this.readProfiles = config.readNetworkProfiles ?? readWindowsNetworkProfiles;
+    this.networkTimer = null;
+    this.onNetworkChange = null;
     this.lanServer = createLanServer({
       host: config.lanHost,
       port: config.lanPort,
@@ -65,6 +71,11 @@ export class ForwardAgent extends EventEmitter {
     }
     this.lanPort = await this.lanServer.start();
     if (this.lanPort) this.logger.info(`LAN reachability endpoint on ${this.config.lanHost}:${this.lanPort}`);
+    await this.#checkNetwork({ initial: true });
+    this.networkTimer = setInterval(() => {
+      this.#checkNetwork().catch((error) => this.logger.warn('Network check failed', { error: error.message }));
+    }, this.config.networkCheckIntervalMs);
+    this.networkTimer.unref?.();
     this.loop = this.#runLoop().catch((error) => {
       this.logger.error('Agent loop crashed', { error: error.message });
       this.#set({ phase: 'error', message: error.message });
@@ -73,6 +84,7 @@ export class ForwardAgent extends EventEmitter {
 
   async stop() {
     this.abort.abort();
+    clearInterval(this.networkTimer);
     this.broker.cancel();
     this.connection?.close();
     if (this.view.pairing?.sessionId && this.hub) {
@@ -99,15 +111,16 @@ export class ForwardAgent extends EventEmitter {
       hub: this.hub ? { url: this.hub.url, name: this.hub.info.hubName, source: this.hub.source } : null,
       lanPort: this.lanPort ?? null,
       addresses: this.getNetwork().addresses,
+      phoneUrl: this.hub ? (this.#phoneUrl() ?? null) : null,
       pendingConfirmation: this.broker.current,
       ...this.view,
     };
   }
 
+  /** This PC's current LAN addresses (default-route interface first), as reported to the hub. */
   getNetwork() {
-    const all = listLanAddresses();
-    const real = all.filter((candidate) => !candidate.virtual);
-    const chosen = (real.length ? real : all).slice(0, 8);
+    const { usable, candidates } = this.network;
+    const chosen = (usable.length ? usable : candidates).slice(0, 8);
     return {
       lanPort: this.lanPort || this.config.lanPort,
       addresses: chosen.map(({ address, interface: name }) => ({ address, interface: name })),
@@ -118,11 +131,43 @@ export class ForwardAgent extends EventEmitter {
     return this.broker.answer(approved);
   }
 
-  /** Asks the hub for a one-time sign-in link so this PC's browser can open the dashboard as this PC. */
-  async createDashboardLink() {
-    if (!this.token || !this.hub) throw new Error('This PC is not connected to a hub yet');
-    const { ticket } = await new HubClient(this.hub.url).post('/api/auth/browser-tickets', {}, { token: this.token });
-    return `${this.#dashboardBase()}/link?ticket=${encodeURIComponent(ticket)}`;
+  /**
+   * Asks the hub for a one-time sign-in link so this PC's browser can open the dashboard as this PC.
+   * `returnOrigin` is the dashboard origin the browser came from (localhost or a LAN IP). Browsers keep
+   * sign-ins per origin, so the ticket must go back to that exact origin — but only if it really is a
+   * Forward dashboard address (loopback or one of the hub's current dashboard URLs, on the dashboard
+   * port). Anything else is refused so a ticket can never be sent to another website.
+   */
+  async createDashboardLink(returnOrigin = null) {
+    if (!this.token || !this.hub) throw new Error('This PC is not paired and connected to a hub yet. Pair it from your phone first.');
+    const client = new HubClient(this.hub.url);
+    try {
+      const info = await client.get('/api/discovery');
+      this.hub.info = { ...this.hub.info, ...info };
+    } catch {
+      // keep the last known addresses
+    }
+    const base = returnOrigin ? this.#checkReturnOrigin(returnOrigin) : this.#dashboardBase();
+    const { ticket } = await client.post('/api/auth/browser-tickets', {}, { token: this.token });
+    return `${base}/link?ticket=${encodeURIComponent(ticket)}`;
+  }
+
+  #checkReturnOrigin(raw) {
+    let url;
+    try {
+      url = new URL(raw);
+    } catch {
+      throw new Error('Invalid dashboard address');
+    }
+    const frontendUrls = (this.hub.info.frontendUrls ?? []).map((u) => new URL(u));
+    const ports = new Set(frontendUrls.map((u) => u.port));
+    if (ports.size === 0) ports.add('5173');
+    const knownHosts = new Set(frontendUrls.map((u) => u.hostname));
+    const hostOk = isLoopbackHost(url.hostname) || knownHosts.has(url.hostname);
+    if (!['http:', 'https:'].includes(url.protocol) || !hostOk || !ports.has(url.port) || url.username || url.password) {
+      throw new Error(`Refusing to send a sign-in link to ${url.origin}: it is not this hub's dashboard address`);
+    }
+    return url.origin;
   }
 
   restartPairing() {
@@ -131,6 +176,30 @@ export class ForwardAgent extends EventEmitter {
   }
 
   // ---------------------------------------------------------------------------
+
+  /**
+   * Re-reads this PC's interfaces. On a change (Wi-Fi ↔ hotspot, new DHCP lease) it logs the new
+   * address and lets the current phase react: a connection over a LAN URL is re-evaluated at once,
+   * pairing refreshes its QR code. The device ID and credential are kept.
+   */
+  async #checkNetwork({ initial = false } = {}) {
+    const next = await this.readSnapshot();
+    const previous = this.network;
+    this.network = next;
+    if (!initial && next.key === previous.key) return;
+
+    const primary = next.usable[0];
+    const label = primary ? `${primary.interface} ${primary.address}${primary.primary ? ' (default route)' : ''}` : 'no usable LAN address';
+    if (initial) {
+      this.logger.info(`This PC's network: ${label}`);
+    } else {
+      const before = previous.usable.map((c) => c.address).join(', ') || 'none';
+      this.logger.warn(`Network changed: ${before} → ${next.usable.map((c) => c.address).join(', ') || 'none'} (now ${label}). Device ID is unchanged.`);
+    }
+    for (const warning of publicProfileWarnings(await this.readProfiles(), next.usable)) this.logger.warn(warning);
+    if (!initial) this.onNetworkChange?.(next);
+    this.emit('change', this.snapshot());
+  }
 
   #set(patch) {
     this.view = { ...this.view, ...patch };
@@ -144,22 +213,51 @@ export class ForwardAgent extends EventEmitter {
       const state = this.stateStore.get();
       const found = await discoverHub({
         configuredUrl: this.config.hubUrl,
-        lastKnown: state.hub,
+        storedUrl: state.hub?.url ?? null,
         pinnedHubId: this.token ? state.hub?.hubId : null,
+        localPort: this.config.localHubPort,
+        usableCandidates: this.network.usable,
         timeoutMs: this.config.discoveryTimeoutMs,
+        enableScan: this.config.subnetScan,
+        scanTimeoutMs: this.config.subnetScanTimeoutMs,
         logger: this.logger,
+        ...(this.config.discoveryOverrides ?? {}),
       });
       if (signal.aborted) return;
+
+      // Never keep trusting an outdated IP: a stored URL that no longer answers is dropped
+      // (the pinned hub ID is kept so only the same hub is accepted at its new address).
+      if (found.staleStored) {
+        this.logger.warn(`Stored hub URL ${found.staleStored.url} is stale: ${found.staleStored.reason}. Forgetting it.`);
+        await this.stateStore.update({ hub: state.hub ? { ...state.hub, url: null } : null });
+      }
+
       if (!found.url) {
         const message =
-          'No Forward hub found. Start the backend on the hub PC, or set FORWARD_HUB_URL in pc-agent/.env (e.g. http://192.168.43.10:4000).';
-        this.#set({ phase: 'hub-unreachable', message, hub: null });
-        this.logger.warn(message, { tried: found.tried });
-        await sleep(10_000, signal);
+          'No Forward hub found. Start the backend ("npm run dev") on the hub PC, or set FORWARD_HUB_URL in pc-agent/.env to http://<hub PC IP>:4000.';
+        this.#set({ phase: 'hub-unreachable', message, hub: null, attempts: found.attempts });
+        this.logger.warn(message);
+        const primary = this.network.usable[0];
+        this.logger.warn(`  This PC: ${primary ? `${primary.interface} ${primary.address}` : 'no usable LAN address (not connected?)'}`);
+        for (const attempt of found.attempts) this.logger.warn(`  ✗ ${attempt.method}: ${attempt.url} — ${attempt.reason}`);
+        // Retry sooner if the network changes in the meantime.
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 10_000);
+          this.onNetworkChange = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          signal.addEventListener('abort', () => {
+            clearTimeout(timer);
+            resolve();
+          }, { once: true });
+        });
+        this.onNetworkChange = null;
         continue;
       }
       this.hub = found;
-      this.logger.info(`Found hub "${found.info.hubName}" at ${found.url} (via ${found.source})`);
+      this.#set({ attempts: [] });
+      this.logger.info(`Found hub "${found.info.hubName}" at ${found.url} (method: ${found.source})`);
 
       if (!this.token) {
         const outcome = await this.#pair();
@@ -211,6 +309,7 @@ export class ForwardAgent extends EventEmitter {
       const finish = async (reason) => {
         if (finished) return;
         finished = true;
+        this.onNetworkChange = null;
         clearInterval(watchdog);
         this.connection?.close();
         this.connection = null;
@@ -239,7 +338,23 @@ export class ForwardAgent extends EventEmitter {
           if (this.terminal) printStatus(`${reason} Pairing again.`);
           finish('revoked');
         },
+        onHubNetwork: (info) => {
+          // The hub PC's address changed; keep dashboard links current.
+          this.hub.info = { ...this.hub.info, frontendUrls: info.frontendUrls };
+          this.logger.info(`Hub reports new dashboard URL(s): ${info.frontendUrls.join(', ') || 'none'}`);
+        },
       });
+
+      // This PC's network changed. A loopback connection survives it (the hub is on this PC) and only
+      // needs the new addresses reported; a connection over a LAN IP is re-evaluated immediately.
+      this.onNetworkChange = () => {
+        if (isLoopbackHost(new URL(this.hub.url).hostname)) {
+          this.connection?.reportNetwork();
+        } else {
+          this.logger.warn(`Re-checking the hub connection (${this.hub.url}) after the network change`);
+          finish('rediscover');
+        }
+      };
 
       // If the hub has been gone for a while, its IP may have changed: rediscover it.
       const watchdog = setInterval(() => {
@@ -253,14 +368,21 @@ export class ForwardAgent extends EventEmitter {
     });
   }
 
-  #pairingUrls(session) {
+  /** Phone-facing pairing URLs from the hub's *current* addresses. Never localhost; empty if offline. */
+  #pairingUrls(frontendUrls, code) {
     const hubHost = new URL(this.hub.url).hostname;
-    let urls = rankFrontendUrls(session.frontendUrls ?? [], this.hub.url);
+    let urls = rankFrontendUrls(frontendUrls ?? [], this.hub.url).filter((u) => !isLoopbackHost(new URL(u).hostname));
     if (!isLoopbackHost(hubHost) && !urls.some((u) => new URL(u).hostname === hubHost)) {
       const port = urls[0] ? new URL(urls[0]).port : '5173';
       urls = [`http://${hubHost}:${port}`, ...urls];
     }
-    return urls.map((base) => `${base}/pair?code=${session.code}`);
+    return urls.map((base) => `${base}/pair?code=${code}`);
+  }
+
+  /** Where a phone on this network should open the dashboard (never localhost). */
+  #phoneUrl() {
+    const urls = rankFrontendUrls(this.hub.info.frontendUrls ?? [], this.hub.url).filter((u) => !isLoopbackHost(new URL(u).hostname));
+    return urls[0];
   }
 
   #dashboardBase() {
@@ -292,7 +414,7 @@ export class ForwardAgent extends EventEmitter {
 
       this.pairingSecret = session.sessionSecret;
       this.restartPairingRequested = false;
-      const pairingUrls = this.#pairingUrls(session);
+      const pairingUrls = this.#pairingUrls(session.frontendUrls, session.code);
       this.#set({
         phase: 'pairing',
         message: 'Waiting for a phone to enter the pairing code',
@@ -306,21 +428,26 @@ export class ForwardAgent extends EventEmitter {
           claim: null,
         },
       });
-      if (this.terminal) {
-        await printPairingBanner({
-          displayCode: session.displayCode,
-          pairingUrl: pairingUrls[0] ?? '(no LAN address found — connect this PC to Wi-Fi or the hotspot)',
-          otherUrls: pairingUrls.slice(1).map((u) => u.replace(/\/pair\?.*$/, '')),
-          expiresAt: session.expiresAt,
-          uiUrl: this.uiUrl || 'the agent page',
-        });
-      }
+      await this.#printBanner(session, pairingUrls);
 
       const outcome = await this.#pollSession(client, session);
       if (outcome === 'paired' || outcome === 'hub-lost') return outcome;
       // otherwise: expired / rejected / cancelled / restart → loop for a fresh code
     }
     return 'stopped';
+  }
+
+  async #printBanner(session, pairingUrls) {
+    if (pairingUrls[0]) this.logger.info(`Pairing QR code points to ${pairingUrls[0].replace(/\?code=.*$/, '')}`);
+    else this.logger.warn('No LAN address: the pairing QR code cannot be shown until this PC joins Wi-Fi or the hotspot.');
+    if (!this.terminal) return;
+    await printPairingBanner({
+      displayCode: session.displayCode,
+      pairingUrl: pairingUrls[0] ?? '(no LAN address found — connect this PC to Wi-Fi or the hotspot)',
+      otherUrls: pairingUrls.slice(1).map((u) => u.replace(/\/pair\?.*$/, '')),
+      expiresAt: session.expiresAt,
+      uiUrl: this.uiUrl || 'the agent page',
+    });
   }
 
   async #pollSession(client, session) {
@@ -349,6 +476,16 @@ export class ForwardAgent extends EventEmitter {
       }
 
       this.#set({ pairing: { ...this.view.pairing, status: status.status, claim: status.claim } });
+
+      // The hub's address changed while this code is on screen: refresh the QR code (same code).
+      if (status.status === 'pending' && Array.isArray(status.frontendUrls)) {
+        const urls = this.#pairingUrls(status.frontendUrls, session.code);
+        if ((urls[0] ?? null) !== this.view.pairing.pairingUrl) {
+          this.logger.warn('Network changed during pairing; updated the QR code to the new address');
+          this.#set({ pairing: { ...this.view.pairing, pairingUrl: urls[0] ?? null, otherUrls: urls.slice(1) } });
+          await this.#printBanner(session, urls);
+        }
+      }
 
       if (status.status === 'awaiting_confirmation') {
         if (!asked) {

@@ -1,6 +1,8 @@
 import { AppError } from '../../shared/errors/app-error.js';
 import { generateToken, hashSecret } from '../../shared/utils/crypto.js';
 
+export const MAX_BROWSER_SESSIONS_PER_PC = 5;
+
 /**
  * Lets the browser on a paired PC open the dashboard as that PC without a second pairing:
  * the PC Agent (holding the agent credential) asks for a one-time ticket, opens
@@ -31,6 +33,9 @@ export class BrowserSessionService {
       throw AppError.badRequest('This sign-in link is invalid or expired. Open the dashboard from the PC Agent again.', null, 'INVALID_TICKET');
     }
     const deviceToken = await this.deviceService.issueCredential(entry.deviceId, 'browser');
+    // Each "Open dashboard" adds a browser credential to the SAME device (never a new device).
+    // Keep the newest few (e.g. localhost + LAN origin + another browser) so they can't pile up.
+    await this.deviceService.pruneCredentials(entry.deviceId, 'browser', MAX_BROWSER_SESSIONS_PER_PC);
     return { deviceToken, device: this.deviceService.getPublic(entry.deviceId) };
   }
 

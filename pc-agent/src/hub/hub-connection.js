@@ -4,7 +4,7 @@ import { io } from 'socket.io-client';
  * Persistent Socket.IO connection to the hub with heartbeats and network-change reports.
  * Calls back on status changes so the agent can surface them in the terminal and UI.
  */
-export function connectToHub({ url, token, getNetwork, networkCheckIntervalMs, logger, onStatus, onRevoked }) {
+export function connectToHub({ url, token, getNetwork, networkCheckIntervalMs, logger, onStatus, onRevoked, onHubNetwork = () => {} }) {
   const socket = io(url, {
     auth: { token },
     transports: ['websocket', 'polling'],
@@ -79,6 +79,11 @@ export function connectToHub({ url, token, getNetwork, networkCheckIntervalMs, l
     onStatus({ status: 'reconnecting', url, reason: error.message, disconnectedSince });
   });
 
+  // The hub PC's own address changed (e.g. it moved to the phone hotspot).
+  socket.on('hub:network', (info) => {
+    if (info && Array.isArray(info.frontendUrls)) onHubNetwork(info);
+  });
+
   socket.on('session:revoked', ({ reason } = {}) => {
     socket.disconnect();
     onRevoked(reason || 'This PC was unpaired.');
@@ -86,6 +91,12 @@ export function connectToHub({ url, token, getNetwork, networkCheckIntervalMs, l
 
   return {
     socket,
+    /** Sends the current LAN addresses now (called when this PC's network changes). */
+    reportNetwork() {
+      const network = getNetwork();
+      lastNetworkKey = networkKey(network);
+      if (socket.connected) socket.emit('agent:network', { network });
+    },
     get disconnectedSince() {
       return disconnectedSince;
     },

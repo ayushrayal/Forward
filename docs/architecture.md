@@ -65,6 +65,16 @@ frontend/src/
 - **Hub identity**: `hub_…` stored in `data/hub.json`. Once paired, an agent pins it and ignores other hubs.
 - **Mutual checks without TLS**: before sending its token, the agent asks the hub to prove it knows the token hash: `HMAC(sha256(token), "hub:"+challenge)`. Reachability probes ask the agent to prove it holds the token: `HMAC(sha256(token), "ping:"+challenge)`. Neither side ever sends the token in these checks.
 
+## Device roles in the dashboard
+
+The interface is chosen from evidence, in this order:
+
+1. **Signed in:** the device type of the browser's credential on the hub (`windows` → PC view with a *This PC* card; `android` → phone view).
+2. **Signed out:** `GET /api/discovery/whoami` tells the browser whether its request comes from a PC: the hub PC itself, or the LAN address a paired PC Agent reported. If it does, the browser gets **Open Forward dashboard on this PC**. Only the loopback Vite proxy's `X-Forwarded-For` is trusted.
+3. The user-agent is only a tie-breaker. An Android browser is never treated as the Windows PC, and a browser with no PC evidence that isn't Android is offered both paths.
+
+None of this authenticates anything. A PC browser signs in only through the agent's one-time ticket: dashboard → `http://127.0.0.1:47100/?return=<dashboard origin>` → the user clicks the button → the agent validates the origin (loopback, or one of the hub's current dashboard URLs, on the dashboard port) → `<origin>/link?ticket=…`. Each origin (`localhost`, LAN IP) has its own sign-in, but every one maps to the same PC device, capped at 5 browser credentials.
+
 ## Pairing protocol
 
 ```
@@ -96,13 +106,34 @@ PC Agent                      Hub                          Phone
 
 | Method | Used by | Notes |
 | --- | --- | --- |
-| QR code / typed code | Phone → hub | The QR holds `http://<hub LAN IP>:5173/pair?code=…`. Hub IPs are read from the OS on every request, never hardcoded; virtual adapters (WSL, Hyper-V, VirtualBox, VPN) are filtered out. |
-| `FORWARD_HUB_URL` | Agent → hub | Explicit setting, always tried first. Needed when multicast is blocked. |
-| Last known hub URL | Agent → hub | Survives restarts. |
-| mDNS `_forward-hub._tcp` | Agent → hub | Best effort; often blocked on Android hotspots. |
+| QR code / typed code | Phone → hub | The QR holds `http://<hub LAN IP>:5173/pair?code=…`. The IP comes from the hub's network monitor: the interface carrying the **default route** is ranked first, and virtual adapters (WSL, Hyper-V, VirtualBox, VPN, Windows `Local Area Connection*` Wi-Fi Direct / Mobile Hotspot adapters) are excluded. Loopback is never put in a QR code; with no LAN address there is simply no QR code. |
+| `FORWARD_HUB_URL` | Agent → hub | Explicit setting, tried first. |
+| This PC (`127.0.0.1:AGENT_LOCAL_HUB_PORT`) | Agent → hub | The hub usually runs on the same laptop. Loopback never goes stale when the LAN IP changes. |
+| Stored hub URL | Agent → hub | Validated before use. If it doesn't answer it is logged as stale and removed from the agent state (the pinned hub ID is kept). |
+| mDNS `_forward-hub._tcp` | Agent → hub | Best effort; often blocked on Android hotspots and Public networks. The hub re-advertises after every network change. |
+| Subnet scan | Agent → hub | Last resort: `GET /api/discovery` on port 4000 across this PC's /24 (≈4 s, private ranges only), for a hub on another PC when multicast is blocked. |
 | Agent LAN endpoint | Hub/phone → agent | `GET :47101/forward/ping?challenge=` → HMAC proof. Confirms the PC answering at an address is really that PC. |
 
-**IP changes.** The agent rereads its interfaces every 10 s and sends `agent:network` when they change. The hub updates the record (same device ID), clears the old reachability result and probes again. If the hub itself disappears for 30 s (e.g. the hub PC got a new IP), the agent runs discovery again. Address records are flagged `stale` once the agent has been offline for longer than `ADDRESS_STALE_AFTER_MS`.
+Every failed attempt is recorded with its method, URL and reason (refused, timed out, unreachable from this network, a different hub, not a hub). Failures are logged and shown on the agent page.
+
+### Network changes (e.g. home Wi-Fi → phone hotspot)
+
+```
+Windows gets a new IP
+  ├─ hub NetworkMonitor (every NETWORK_CHECK_INTERVAL_MS, 5 s)
+  │    logs "Network changed: old → new" + new backend/dashboard URLs
+  │    restarts mDNS on the new interface
+  │    emits hub:network to connected browsers and agents
+  │    pairing status now returns the new dashboard URLs → agent refreshes the QR code (same code)
+  └─ agent network check (every AGENT_NETWORK_CHECK_INTERVAL_MS, 5 s)
+       connected via 127.0.0.1 → stays connected, sends agent:network (device ID unchanged)
+       connected via a LAN IP  → re-runs discovery immediately (finds 127.0.0.1 on the hub laptop)
+       hub not found yet       → retries discovery immediately instead of waiting 10 s
+```
+
+Device IDs and credentials never depend on IP addresses, so no re-pairing is needed for PCs. A phone browser *is* affected: its stored credential belongs to the old `http://IP:port` origin, so after the hub's IP changes the phone pairs once on the new address.
+
+On Windows, the hub and agent also read `Get-NetConnectionProfile` and warn when the active network is **Public**, because Windows Firewall then blocks the phone.
 
 ## Connection states shown to the user
 

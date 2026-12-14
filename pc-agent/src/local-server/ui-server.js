@@ -87,8 +87,14 @@ export function createUiServer({ agent, port, logger }) {
       }
 
       if (req.method === 'POST' && url.pathname === '/api/dashboard-link') {
-        const link = await agent.createDashboardLink();
-        return send(res, 200, { success: true, data: { url: link } });
+        const body = await readJson(req);
+        const returnOrigin = typeof body.returnOrigin === 'string' && body.returnOrigin.length <= 200 ? body.returnOrigin : null;
+        try {
+          const link = await agent.createDashboardLink(returnOrigin);
+          return send(res, 200, { success: true, data: { url: link } });
+        } catch (error) {
+          return send(res, 400, { success: false, message: error.message });
+        }
       }
 
       return send(res, 404, { success: false, message: 'Not found' });

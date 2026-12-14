@@ -99,6 +99,11 @@ export function createConfig(env = process.env, overrides = {}) {
       addressStaleMs: readInt(env, 'ADDRESS_STALE_AFTER_MS', 120_000, { min: 1000 }),
     },
 
+    network: {
+      // How often the hub re-reads its interfaces to notice Wi-Fi ↔ hotspot switches and new IPs.
+      checkIntervalMs: readInt(env, 'NETWORK_CHECK_INTERVAL_MS', 5_000, { min: 500 }),
+    },
+
     mdns: {
       enabled: readBool(env, 'MDNS_ENABLED', true),
       serviceType: 'forward-hub',

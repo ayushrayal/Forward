@@ -5,6 +5,7 @@ import path from 'node:path';
 import { io } from 'socket.io-client';
 import { createConfig } from '../src/config/env.js';
 import { createHub } from '../src/hub.js';
+import { readNetworkSnapshot } from '../src/shared/utils/network.js';
 
 export function makeClock(start = Date.now()) {
   let current = start;
@@ -19,7 +20,7 @@ export function randomInstallId() {
   return randomBytes(18).toString('base64url');
 }
 
-export async function startTestHub(overrides = {}, { now } = {}) {
+export async function startTestHub(overrides = {}, { now, readSnapshot, readProfiles } = {}) {
   const dataDir = overrides.dataDir ?? (await fs.mkdtemp(path.join(os.tmpdir(), 'forward-test-')));
   const config = createConfig(
     { NODE_ENV: 'test' },
@@ -33,7 +34,7 @@ export async function startTestHub(overrides = {}, { now } = {}) {
       ...overrides,
     },
   );
-  const hub = await createHub({ config, now });
+  const hub = await createHub({ config, now, ...(readSnapshot ? { readSnapshot } : {}), ...(readProfiles ? { readProfiles } : {}) });
   await hub.start();
   const baseUrl = `http://127.0.0.1:${hub.port}`;
   const sockets = [];
@@ -139,3 +140,22 @@ export function waitFor(socket, event, predicate, timeoutMs = 3000) {
 }
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Simulated network for tests: build snapshots from fake OS interfaces through the real ranking
+ * code. `net.set({ 'Wi-Fi': '10.71.4.23' }, '10.71.4.23')` switches networks.
+ */
+export function makeFakeNetwork(initial, primary = null) {
+  let interfaces = {};
+  let primaryAddress = null;
+  const set = (map, primaryIp = null) => {
+    interfaces = Object.fromEntries(
+      Object.entries(map).map(([name, address]) => [name, [{ family: 'IPv4', address, internal: false, netmask: '255.255.255.0' }]]),
+    );
+    primaryAddress = primaryIp;
+  };
+  set(initial, primary);
+  const read = () =>
+    readNetworkSnapshot({ getInterfaces: () => interfaces, detectPrimary: async () => primaryAddress });
+  return { read, set };
+}

@@ -8,6 +8,7 @@ import { ForwardAgent } from '../src/agent.js';
 import { createAgentConfig } from '../src/config/env.js';
 import { discoverHub } from '../src/discovery/hub-discovery.js';
 import { createLogger } from '../src/utils/logger.js';
+import { listLanAddresses } from '../src/utils/network.js';
 
 async function until(predicate, { timeoutMs = 8000, label = 'condition' } = {}) {
   const started = Date.now();
@@ -42,7 +43,12 @@ async function makeAgent(hubUrl, name, dataDir) {
 /** Plays the phone: reads the code the agent displays, claims it, PC approves. */
 async function pairThroughAgent(ctx, agent, { phoneToken, phoneName = 'Pixel 8' } = {}) {
   const pairing = await until(() => agent.snapshot().pairing?.displayCode && agent.snapshot().pairing, { label: 'pairing code' });
-  assert.match(pairing.pairingUrl ?? '', /\/pair\?code=[0-9A-Z]{8}$/);
+  // A QR/pairing URL needs a LAN address; on a machine with no network (e.g. Wi-Fi off) it is null by design.
+  if (listLanAddresses().some((candidate) => !candidate.virtual)) {
+    assert.match(pairing.pairingUrl ?? '', /\/pair\?code=[0-9A-Z]{8}$/);
+  } else {
+    assert.equal(pairing.pairingUrl, null);
+  }
   const claim = await ctx.api('POST', '/api/pairing/claim', { body: { code: pairing.displayCode, deviceName: phoneName }, token: phoneToken });
   assert.equal(claim.status, 202);
   const pending = await until(() => agent.snapshot().pendingConfirmation, { label: 'confirmation prompt' });
@@ -174,9 +180,9 @@ describe('PC Agent against a real hub', () => {
     const viaMdns = await discoverHub({
       configuredUrl: 'http://127.0.0.1:1',
       timeoutMs: 100,
-      browse: async () => [{ url: ctx.baseUrl, hubId: ctx.hub.hubIdentity.hubId, source: 'mdns' }],
+      browse: async () => [{ url: ctx.baseUrl, hubId: ctx.hub.hubIdentity.hubId }],
     });
     assert.equal(viaMdns.url, ctx.baseUrl);
-    assert.equal(viaMdns.source, 'mdns');
+    assert.equal(viaMdns.source, 'mDNS');
   });
 });

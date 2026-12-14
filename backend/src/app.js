@@ -12,7 +12,7 @@ import { createAuthenticate } from './shared/middleware/authenticate.js';
 import { createErrorHandler, notFoundHandler } from './shared/middleware/error-handler.js';
 import { createOriginGuard } from './shared/middleware/origin-guard.js';
 
-export function createApp({ config, logger, services, isOriginAllowed, getFrontendUrls, hubIdentity, startedAt }) {
+export function createApp({ config, logger, services, isOriginAllowed, getFrontendUrls, getNetworkInfo, classifyRequester, hubIdentity, startedAt }) {
   const { deviceService, reachabilityService, pairingService, browserSessionService } = services;
   const app = express();
 
@@ -52,7 +52,7 @@ export function createApp({ config, logger, services, isOriginAllowed, getFronte
   api.use(express.json({ limit: '16kb' }));
 
   api.use('/health', createHealthRoutes({ config, startedAt }));
-  api.use('/discovery', createDiscoveryRoutes({ hubIdentity, config, deviceService, getFrontendUrls }));
+  api.use('/discovery', createDiscoveryRoutes({ hubIdentity, config, deviceService, getFrontendUrls, getNetworkInfo, classifyRequester }));
   const pairingRoutes = createPairingRoutes({ pairingService, optionalAuthenticate, config });
   api.use('/pairing', pairingRoutes);
   api.use('/auth', createAuthRoutes({ browserSessionService, deviceService, authenticate }));

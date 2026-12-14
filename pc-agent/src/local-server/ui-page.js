@@ -46,6 +46,7 @@ export function renderAgentPage({ nonce }) {
   <div class="card">
     <span class="pill"><span class="dot" id="phaseDot"></span><span id="phaseText">Loading…</span></span>
     <p class="muted" id="message" style="margin:12px 0 0"></p>
+    <ul class="muted" id="attempts" style="margin:10px 0 0; padding-left:18px; font-size:12px"></ul>
   </div>
 
   <div class="card hidden" id="pairCard">
@@ -64,6 +65,11 @@ export function renderAgentPage({ nonce }) {
     <div class="row"><button class="danger" id="reject">Reject</button><button class="primary" id="approve">Allow</button></div>
   </div>
 
+  <div class="card hidden" id="returnNotice">
+    <strong>Opening Forward on this PC</strong>
+    <p class="muted" id="returnText" style="margin:6px 0 0"></p>
+  </div>
+
   <div class="card hidden" id="connectedCard">
     <button class="primary" id="openDashboard" style="width:100%">Open Forward dashboard on this PC</button>
     <p class="muted center" id="linkError"></p>
@@ -73,13 +79,16 @@ export function renderAgentPage({ nonce }) {
     <dl>
       <dt>Device ID</dt><dd id="deviceId">not paired</dd>
       <dt>Hub</dt><dd id="hub">—</dd>
-      <dt>LAN check</dt><dd id="lan">—</dd>
+      <dt>This PC</dt><dd id="lan">—</dd>
+      <dt>Phone URL</dt><dd id="phoneUrl">—</dd>
       <dt>Version</dt><dd id="version">—</dd>
     </dl>
   </div>
 </main>
 <script>
   const NONCE = ${JSON.stringify(nonce)};
+  // Dashboard origin to return to (the agent validates it before issuing a sign-in link).
+  const RETURN_ORIGIN = new URLSearchParams(location.search).get('return');
   const $ = (id) => document.getElementById(id);
   const api = (path, options = {}) => fetch(path, { ...options, headers: { 'x-forward-ui-nonce': NONCE, 'content-type': 'application/json', ...(options.headers || {}) } }).then((r) => r.json());
   const phaseStyle = { connected: ['ok', 'Online'], pairing: ['warn', 'Ready to pair'], 'awaiting-confirmation': ['warn', 'Confirm pairing'], connecting: ['warn', 'Connecting'], reconnecting: ['warn', 'Reconnecting'], discovering: ['warn', 'Finding hub'], 'hub-unreachable': ['bad', 'Hub not found'], error: ['bad', 'Error'], starting: ['', 'Starting'] };
@@ -106,6 +115,14 @@ export function renderAgentPage({ nonce }) {
     $('hub').textContent = state.hub ? state.hub.name + ' · ' + state.hub.url + ' (' + state.hub.source + ')' : 'not found';
     $('lan').textContent = state.lanPort ? state.addresses.map((a) => a.address + ':' + state.lanPort).join(', ') || 'no LAN address' : 'endpoint not running';
     $('version').textContent = state.version;
+    $('phoneUrl').textContent = state.phoneUrl || 'unknown until the hub is found';
+    const list = $('attempts');
+    list.textContent = '';
+    for (const a of state.attempts || []) {
+      const li = document.createElement('li');
+      li.textContent = a.method + ' ' + a.url + ': ' + a.reason;
+      list.appendChild(li);
+    }
 
     const pairing = state.pairing && !state.paired && !state.pendingConfirmation;
     $('pairCard').classList.toggle('hidden', !pairing);
@@ -123,6 +140,15 @@ export function renderAgentPage({ nonce }) {
       $('verifyCode').textContent = confirm.verificationCode;
     }
     $('connectedCard').classList.toggle('hidden', !(state.paired && state.phase === 'connected'));
+    // Arrived from the dashboard's "Open Forward dashboard on this PC" button.
+    $('returnNotice').classList.toggle('hidden', !RETURN_ORIGIN);
+    if (RETURN_ORIGIN) {
+      $('returnText').textContent = state.paired && state.phase === 'connected'
+        ? 'Click the button below to sign ' + RETURN_ORIGIN + ' in as this PC.'
+        : state.paired
+          ? 'Waiting for the connection to the hub… the button appears when this PC is online.'
+          : 'This PC is not paired yet. Enter the code below on your Android phone and allow it here; then you can open the dashboard.';
+    }
   }
 
   async function decide(approve) {
@@ -136,9 +162,10 @@ export function renderAgentPage({ nonce }) {
   $('newCode').onclick = () => api('/api/pairing/restart', { method: 'POST' }).then(refresh);
   $('openDashboard').onclick = async () => {
     $('linkError').textContent = '';
-    const res = await api('/api/dashboard-link', { method: 'POST' });
-    if (res.success) window.open(res.data.url, '_blank', 'noopener');
-    else $('linkError').textContent = res.message;
+    const res = await api('/api/dashboard-link', { method: 'POST', body: JSON.stringify(RETURN_ORIGIN ? { returnOrigin: RETURN_ORIGIN } : {}) });
+    if (!res.success) $('linkError').textContent = res.message;
+    else if (RETURN_ORIGIN) location.assign(res.data.url); // back to the tab the user came from
+    else window.open(res.data.url, '_blank', 'noopener');
   };
 
   refresh();

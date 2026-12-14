@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router';
 import { PageHeader } from '../../components/layout/page-header.jsx';
 import { Button } from '../../components/ui/button.jsx';
 import { EmptyState, ErrorState, SkeletonCard } from '../../components/ui/states.jsx';
+import { PcSignInCard } from '../pc/pc-sign-in-card.jsx';
 import { useSession } from '../session/session-context.js';
 import { DeviceCard } from './components/device-card.jsx';
 import { useSortedDevices } from './use-sorted-devices.js';
@@ -21,6 +22,15 @@ export function DevicesPage() {
   const { isPaired, devices, me, loadState, loadError, selectedDeviceId } = session;
   const sorted = useSortedDevices(devices, me?.id);
   const visible = sorted.filter((d) => filter === 'all' || d.status === filter);
+
+  if (!isPaired && (session.role === 'pc-signed-out' || session.role === 'unknown')) {
+    return (
+      <>
+        <PageHeader title="Connected devices" description="Sign this browser in to see devices." />
+        <PcSignInCard pcPaired={session.requester.pcPaired} />
+      </>
+    );
+  }
 
   if (!isPaired) {
     return (

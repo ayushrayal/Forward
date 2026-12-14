@@ -10,14 +10,8 @@ const hub = await createHub({ config, logger });
 
 try {
   const port = await hub.start();
-  const urls = hub.getFrontendUrls();
-  logger.info(`Forward hub listening on http://${config.host}:${port} (API at /api, Socket.IO at /socket.io)`);
+  logger.info(`Forward hub listening on ${config.host}:${port} (all interfaces when 0.0.0.0) — API /api, Socket.IO /socket.io`);
   logger.info(`Hub ID ${hub.hubIdentity.hubId} · name "${config.hubName}"`);
-  if (urls.length) {
-    logger.info(`Dashboard URLs for phones on this network: ${urls.join('  ')}`);
-  } else {
-    logger.warn('No LAN IPv4 address found. Connect this PC to Wi-Fi or the phone hotspot.');
-  }
 } catch (error) {
   if (error.code === 'EADDRINUSE') {
     logger.error(`Port ${config.port} is already in use. Set PORT in backend/.env or stop the other process.`);

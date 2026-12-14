@@ -1,6 +1,5 @@
 import { Bonjour } from 'bonjour-service';
-import { isPrivateIPv4, isLoopbackHost } from '../utils/network.js';
-import { HubClient } from '../hub/hub-client.js';
+import { isLoopbackHost, isPrivateIPv4 } from '../utils/network.js';
 
 /** Browses mDNS for _forward-hub._tcp for up to `timeoutMs`. Returns candidate base URLs. */
 export function browseMdns({ timeoutMs, logger }) {
@@ -16,12 +15,11 @@ export function browseMdns({ timeoutMs, logger }) {
     }
     const browser = bonjour.find({ type: 'forward-hub', protocol: 'tcp' }, (service) => {
       const ipv4 = (service.addresses ?? []).filter((a) => /^\d+\.\d+\.\d+\.\d+$/.test(a));
-      // Prefer private LAN addresses, ignore link-local.
       ipv4.sort((a, b) => Number(isPrivateIPv4(b)) - Number(isPrivateIPv4(a)));
       for (const address of ipv4) {
         if (address.startsWith('169.254.')) continue;
         const url = `http://${address}:${service.port}`;
-        if (!found.has(url)) found.set(url, { url, hubId: service.txt?.hubid ?? null, source: 'mdns' });
+        if (!found.has(url)) found.set(url, { url, hubId: service.txt?.hubid ?? null });
       }
     });
     setTimeout(() => {
@@ -36,55 +34,139 @@ export function browseMdns({ timeoutMs, logger }) {
   });
 }
 
-async function probeHub(url) {
+function describeFailure(error) {
+  const code = error?.cause?.code ?? error?.code;
+  if (error?.name === 'TimeoutError' || code === 'UND_ERR_CONNECT_TIMEOUT') return 'timed out (no device answering at that address)';
+  if (code === 'ECONNREFUSED') return 'connection refused (device is there, but no hub is listening on that port)';
+  if (code === 'EHOSTUNREACH' || code === 'ENETUNREACH') return 'unreachable from this network (address belongs to another network)';
+  if (code === 'ECONNRESET') return 'connection reset';
+  if (/bad port/i.test(error?.cause?.message ?? '')) return 'port is blocked for HTTP clients; use a different port';
+  return code || error?.message || 'no response';
+}
+
+/** Asks `url` whether it is a Forward hub. Returns { ok, info } or { ok: false, reason }. */
+export async function probeHub(url, { timeoutMs = 2500 } = {}) {
   try {
-    const info = await new HubClient(url, { timeoutMs: 2500 }).get('/api/discovery');
-    return info?.service === 'forward-hub' ? info : null;
-  } catch {
-    return null;
+    const response = await fetch(`${url}/api/discovery`, { signal: AbortSignal.timeout(timeoutMs), headers: { accept: 'application/json' } });
+    const payload = await response.json().catch(() => null);
+    if (payload?.success && payload.data?.service === 'forward-hub') return { ok: true, info: payload.data };
+    return { ok: false, reason: `answered, but it is not a Forward hub (HTTP ${response.status})` };
+  } catch (error) {
+    return { ok: false, reason: describeFailure(error) };
   }
 }
 
+/** Hosts of the /24 around each usable address (own address excluded). Bigger subnets are limited to that /24. */
+export function subnetHosts(usableCandidates) {
+  const hosts = [];
+  const seen = new Set();
+  for (const { address } of usableCandidates) {
+    if (!isPrivateIPv4(address)) continue;
+    const prefix = address.split('.').slice(0, 3).join('.');
+    if (seen.has(prefix)) continue;
+    seen.add(prefix);
+    for (let i = 1; i <= 254; i += 1) {
+      const host = `${prefix}.${i}`;
+      if (host !== address) hosts.push(host);
+    }
+  }
+  return hosts;
+}
+
+/** Probes many hosts in parallel batches; returns hubs found (stops at the first accepted one). */
+export async function scanForHubs({ hosts, port, timeoutMs, accept, batchSize = 64, probe = probeHub }) {
+  for (let i = 0; i < hosts.length; i += batchSize) {
+    const batch = hosts.slice(i, i + batchSize);
+    const results = await Promise.all(batch.map(async (host) => ({ url: `http://${host}:${port}`, result: await probe(`http://${host}:${port}`, { timeoutMs }) })));
+    for (const { url, result } of results) {
+      if (result.ok && accept(result.info)) return { url, info: result.info };
+    }
+  }
+  return null;
+}
+
 /**
- * Finds the hub, in order:
- *   1. FORWARD_HUB_URL (explicit configuration always wins)
- *   2. the last hub URL that worked (survives restarts; may be stale if the hub's IP changed)
- *   3. mDNS (_forward-hub._tcp) — may be blocked on Android hotspots
- * If this agent is already paired, only a hub with the pinned hub ID is accepted.
+ * Finds the hub. Order:
+ *   1. FORWARD_HUB_URL              — explicit configuration
+ *   2. this PC (127.0.0.1)          — the hub usually runs on the same laptop; loopback never goes stale
+ *   3. stored hub URL               — validated; if it no longer answers it is reported stale and dropped
+ *   4. mDNS _forward-hub._tcp       — often blocked on phone hotspots / Public networks
+ *   5. subnet scan of this PC's /24 — finds a hub on another PC when multicast is blocked
+ * Once paired, only a hub with the pinned hub ID is accepted. Every attempt is recorded with a
+ * reason so failures can be diagnosed.
  */
-export async function discoverHub({ configuredUrl, lastKnown, pinnedHubId, timeoutMs, logger, browse = browseMdns }) {
-  const tried = [];
-  const accept = async (candidate) => {
-    tried.push(`${candidate.url} (${candidate.source})`);
-    const info = await probeHub(candidate.url);
-    if (!info) return null;
-    if (pinnedHubId && info.hubId !== pinnedHubId) {
-      logger?.warn(`Ignoring a different Forward hub at ${candidate.url} (this PC is paired with another hub)`);
+export async function discoverHub({
+  configuredUrl,
+  storedUrl,
+  pinnedHubId,
+  localPort,
+  usableCandidates = [],
+  timeoutMs,
+  enableScan = true,
+  scanTimeoutMs = 700,
+  logger,
+  browse = browseMdns,
+  scan = scanForHubs,
+}) {
+  const attempts = [];
+  let staleStored = null;
+  const acceptInfo = (info) => !pinnedHubId || info.hubId === pinnedHubId;
+
+  const tryUrl = async (url, method) => {
+    const result = await probeHub(url);
+    if (!result.ok) {
+      attempts.push({ method, url, reason: result.reason });
       return null;
     }
-    return { url: candidate.url, info, source: candidate.source };
+    if (!acceptInfo(result.info)) {
+      attempts.push({ method, url, reason: 'a different Forward hub (this PC is paired with another one)' });
+      return null;
+    }
+    return { url, info: result.info, source: method };
   };
 
+  const finish = (found) => ({ ...found, attempts, staleStored });
+
   if (configuredUrl) {
-    const result = await accept({ url: configuredUrl, source: 'FORWARD_HUB_URL' });
-    if (result) return result;
-    logger?.warn(`Configured FORWARD_HUB_URL ${configuredUrl} did not answer as a Forward hub; trying other methods`);
-  }
-  if (lastKnown?.url && lastKnown.url !== configuredUrl) {
-    const result = await accept({ url: lastKnown.url, source: 'last-known' });
-    if (result) return result;
+    const found = await tryUrl(configuredUrl, 'FORWARD_HUB_URL');
+    if (found) return finish(found);
   }
 
-  logger?.info(`Searching the local network for a Forward hub via mDNS (${Math.round(timeoutMs / 1000)}s)…`);
-  const candidates = await browse({ timeoutMs, logger });
-  // A hub we're pinned to ranks first; otherwise keep mDNS order.
-  candidates.sort((a, b) => Number(b.hubId === pinnedHubId) - Number(a.hubId === pinnedHubId));
-  for (const candidate of candidates) {
-    const result = await accept(candidate);
-    if (result) return result;
+  if (localPort) {
+    const localUrl = `http://127.0.0.1:${localPort}`;
+    if (localUrl !== configuredUrl) {
+      const found = await tryUrl(localUrl, 'this PC');
+      if (found) return finish(found);
+    }
   }
 
-  return { url: null, tried };
+  if (storedUrl && storedUrl !== configuredUrl && !isLoopbackHost(new URL(storedUrl).hostname)) {
+    const found = await tryUrl(storedUrl, 'stored URL');
+    if (found) return finish(found);
+    staleStored = { url: storedUrl, reason: attempts.at(-1).reason };
+  }
+
+  logger?.info(`Searching for a Forward hub via mDNS (${Math.round(timeoutMs / 1000)}s)…`);
+  const mdnsCandidates = await browse({ timeoutMs, logger });
+  if (mdnsCandidates.length === 0) attempts.push({ method: 'mDNS', url: '_forward-hub._tcp', reason: 'no hub announced itself (multicast may be blocked)' });
+  mdnsCandidates.sort((a, b) => Number(b.hubId === pinnedHubId) - Number(a.hubId === pinnedHubId));
+  for (const candidate of mdnsCandidates) {
+    const found = await tryUrl(candidate.url, 'mDNS');
+    if (found) return finish(found);
+  }
+
+  if (enableScan && localPort) {
+    const hosts = subnetHosts(usableCandidates);
+    if (hosts.length) {
+      const prefixes = [...new Set(hosts.map((h) => `${h.split('.').slice(0, 3).join('.')}.0/24`))];
+      logger?.info(`Scanning ${prefixes.join(', ')} for a hub on port ${localPort}…`);
+      const found = await scan({ hosts, port: localPort, timeoutMs: scanTimeoutMs, accept: acceptInfo });
+      if (found) return finish({ ...found, source: 'subnet scan' });
+      attempts.push({ method: 'subnet scan', url: `${prefixes.join(', ')} :${localPort}`, reason: 'no hub answered (other devices may be isolated by the hotspot)' });
+    }
+  }
+
+  return finish({ url: null, info: null, source: null });
 }
 
 /** Picks the dashboard URL best suited to the phone: same host the agent reached the hub on, if it's a LAN IP. */

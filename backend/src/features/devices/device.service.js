@@ -146,6 +146,18 @@ export class DeviceService extends EventEmitter {
     return token;
   }
 
+  /** Keeps only the newest `keep` credentials of a kind (oldest are revoked and their sockets closed). */
+  async pruneCredentials(deviceId, kind, keep) {
+    let revoked = [];
+    await this.repository.update(deviceId, (device) => {
+      const ofKind = device.credentials.filter((c) => c.kind === kind).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      revoked = ofKind.slice(0, Math.max(0, ofKind.length - keep)).map((c) => c.id);
+      device.credentials = device.credentials.filter((c) => !revoked.includes(c.id));
+    });
+    if (revoked.length) this.emit('credentials:revoked', { deviceId, credentialIds: revoked });
+    return revoked.length;
+  }
+
   async revokeCredential(deviceId, credentialId) {
     await this.repository.update(deviceId, (device) => {
       device.credentials = device.credentials.filter((c) => c.id !== credentialId);

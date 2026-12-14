@@ -7,6 +7,8 @@ import { Card } from '../../components/ui/card.jsx';
 import { useNow } from '../../hooks/use-now.js';
 import { apiRequest } from '../../lib/api-client.js';
 import { formatPairingInput, isAndroidBrowser } from '../../lib/format.js';
+import { agentPageUrl } from '../../lib/local-agent.js';
+import { PcSignInCard } from '../pc/pc-sign-in-card.jsx';
 import { useSession } from '../session/session-context.js';
 
 const POLL_MS = 1500;
@@ -80,7 +82,7 @@ export function PairPage() {
   const [submitting, setSubmitting] = useState(false);
   const inputRef = useRef(null);
   const android = isAndroidBrowser();
-  const signedInAsPc = session.me?.type === 'windows';
+  const { role } = session;
   const complete = code.replace('-', '').length === 8;
 
   const submit = async (event) => {
@@ -128,7 +130,16 @@ export function PairPage() {
     setPhase('enter');
   };
 
-  if (signedInAsPc) {
+  if (role === 'pc-signed-out') {
+    return (
+      <>
+        <PageHeader title="Pair new device" description="Pairing codes are entered on the Android phone. On this PC, the Forward agent shows the code." />
+        <PcSignInCard pcPaired={session.requester.pcPaired} />
+      </>
+    );
+  }
+
+  if (role === 'pc') {
     return (
       <>
         <PageHeader title="Pair new device" />
@@ -161,9 +172,13 @@ export function PairPage() {
           <>
             {!android && (
               <div className="animate-rise rounded-2xl border border-warn/25 bg-warn/[0.07] p-4 text-sm text-ink-100">
-                <p className="font-semibold">This browser doesn’t look like Android</p>
+                <p className="font-semibold">Pairing codes are entered on an Android phone</p>
                 <p className="mt-1 text-ink-300">
-                  Codes pair Android phones. To open Forward on a PC, use “Open Forward dashboard” on that PC’s agent page (http://127.0.0.1:47100).
+                  Open this page on the phone you want to pair. If this is a PC running the Forward agent, use{' '}
+                  <a href={agentPageUrl()} className="font-semibold text-brand underline-offset-2 hover:underline">
+                    Open Forward dashboard on this PC
+                  </a>{' '}
+                  instead.
                 </p>
               </div>
             )}
